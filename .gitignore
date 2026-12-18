@@ -7,3 +7,6 @@ __pycache__/
 .terraform/
 *.tfstate
 *.tfstate.*
+
+.coverage
+htmlcov/
