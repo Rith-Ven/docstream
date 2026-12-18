@@ -109,9 +109,7 @@ def get_job(job_id: str):
 
     response = dynamodb.get_item(
         TableName=config.DYNAMODB_TABLE_NAME,
-        Key={
-            "job_id": {"S": job_id}
-        },
+        Key={"job_id": {"S": job_id}},
         ConsistentRead=True,
     )
 
@@ -122,13 +120,15 @@ def get_job(job_id: str):
         )
 
     item = response["Item"]
-
-    # Convert DynamoDB attributes into ordinary JSON
     result = {}
 
     for key, value in item.items():
         if "S" in value:
-            result[key] = value["S"]
+            if key == "results":
+                result[key] = json.loads(value["S"])
+            else:
+                result[key] = value["S"]
+
         elif "N" in value:
             result[key] = int(value["N"])
 
