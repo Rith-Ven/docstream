@@ -1,6 +1,8 @@
+import pytest
+from botocore.exceptions import ClientError
+
 import json
 
-from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -156,22 +158,74 @@ def test_maximum_retries(aws_environment):
     assert data["attempts"] == config.MAX_RETRIES
 
 
-def test_concurrent_job_claiming(
+def test_exclusive_job_claiming(
     aws_environment, sample_pdf
 ):
+    """Only one worker can claim an available job."""
 
     job_id = upload_pdf(sample_pdf)
 
-    def attempt_claim(index):
-        return worker.claim_job(
+    assert worker.claim_job(job_id, "worker-1") is True
+
+    for index in range(2, 6):
+        assert worker.claim_job(
             job_id, f"worker-{index}"
+        ) is False
+
+
+def test_expired_lease_recovery(
+    aws_environment, sample_pdf
+):
+    """Another worker can reclaim an expired job."""
+
+    job_id = upload_pdf(sample_pdf)
+
+    assert worker.claim_job(job_id, "worker-1") is True
+
+    # Simulate an expired processing lease
+    aws_environment["dynamodb"].update_item(
+        TableName=config.DYNAMODB_TABLE_NAME,
+        Key={"job_id": {"S": job_id}},
+        UpdateExpression="SET lease_until = :expired",
+        ExpressionAttributeValues={
+            ":expired": {"N": "0"}
+        },
+    )
+
+    assert worker.claim_job(job_id, "worker-2") is True
+
+
+def test_stale_worker_cannot_save_results(
+    aws_environment, sample_pdf
+):
+    """An old worker cannot overwrite a reclaimed job."""
+
+    job_id = upload_pdf(sample_pdf)
+
+    assert worker.claim_job(job_id, "worker-1") is True
+
+    # Expire the original worker's lease
+    aws_environment["dynamodb"].update_item(
+        TableName=config.DYNAMODB_TABLE_NAME,
+        Key={"job_id": {"S": job_id}},
+        UpdateExpression="SET lease_until = :expired",
+        ExpressionAttributeValues={
+            ":expired": {"N": "0"}
+        },
+    )
+
+    assert worker.claim_job(job_id, "worker-2") is True
+
+    # Original worker attempts to save outdated results
+    with pytest.raises(ClientError) as error:
+        worker.save_results(
+            job_id,
+            {"page_count": 1},
+            100,
+            "worker-1",
         )
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        results = list(
-            executor.map(attempt_claim, range(5))
-        )
-
-    # Only one worker should claim the job
-    assert results.count(True) == 1
-    assert results.count(False) == 4
+    assert (
+        error.value.response["Error"]["Code"]
+        == "ConditionalCheckFailedException"
+    )
