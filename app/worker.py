@@ -1,3 +1,6 @@
+import uuid
+from botocore.exceptions import ClientError
+
 import json
 import logging
 import time
@@ -18,23 +21,50 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def update_job_status(job_id, status):
-    """Update the processing status in DynamoDB."""
+def claim_job(job_id, claim_token):
+    """Atomically claim a job before processing it."""
 
-    dynamodb.update_item(
-        TableName=config.DYNAMODB_TABLE_NAME,
-        Key={"job_id": {"S": job_id}},
-        UpdateExpression="SET #status = :status",
-        ExpressionAttributeNames={
-            "#status": "status"
-        },
-        ExpressionAttributeValues={
-            ":status": {"S": status}
-        },
-    )
+    now = int(time.time())
 
+    try:
+        dynamodb.update_item(
+            TableName=config.DYNAMODB_TABLE_NAME,
+            Key={"job_id": {"S": job_id}},
+            UpdateExpression=(
+                "SET #status = :processing, "
+                "lease_until = :lease, "
+                "claim_token = :token"
+            ),
+            ConditionExpression=(
+                "attribute_exists(job_id) AND "
+                "(#status IN (:pending, :retrying) OR "
+                "(#status = :processing AND lease_until <= :now))"
+            ),
+            ExpressionAttributeNames={
+                "#status": "status"
+            },
+            ExpressionAttributeValues={
+                ":processing": {"S": "PROCESSING"},
+                ":pending": {"S": "PENDING"},
+                ":retrying": {"S": "RETRYING"},
+                ":lease": {"N": str(now + 55)},
+                ":now": {"N": str(now)},
+                ":token": {"S": claim_token},
+            },
+        )
 
-def save_results(job_id, results, processing_time):
+        return True
+
+    except ClientError as error:
+        if (
+            error.response["Error"]["Code"]
+            == "ConditionalCheckFailedException"
+        ):
+            return False
+
+        raise
+
+def save_results(job_id, results, processing_time, claim_token):
     """Store document processing results in DynamoDB."""
 
     dynamodb.update_item(
@@ -58,44 +88,128 @@ def save_results(job_id, results, processing_time):
             ":processing_time": {
                 "N": str(processing_time)
             },
+            ":token": {"S": claim_token},
+            ":processing": {"S":"PROCESSING"},
+        },
+        ConditionExpression = "claim_token = :token AND #status = :processing",
+    )
+
+def handle_failure(job_id, attempt, error, claim_token):
+    """Record processing failures and retry status."""
+
+    status = (
+        "FAILED"
+        if attempt >= config.MAX_RETRIES
+        else "RETRYING"
+    )
+
+    dynamodb.update_item(
+        TableName=config.DYNAMODB_TABLE_NAME,
+        Key={"job_id": {"S": job_id}},
+        UpdateExpression=(
+            "SET #status = :status, "
+            "error_message = :error, "
+            "attempts = :attempts"
+        ),
+        ConditionExpression=(
+            "claim_token = :token AND #status = :processing"
+        ),
+        ExpressionAttributeNames={
+            "#status": "status"
+        },
+        ExpressionAttributeValues={
+            ":status": {"S": status},
+            ":error": {"S": str(error)[:500]},
+            ":attempts": {"N": str(attempt)},
+            ":token": {"S": claim_token},
+            ":processing": {"S": "PROCESSING"},
         },
     )
 
+    logger.warning(
+        "Job %s failed on attempt %d: %s",
+        job_id,
+        attempt,
+        status,
+    )
 
 def process_message(message, queue_url):
-    """Process an individual SQS message."""
+    """Process a job with idempotency and retry handling."""
 
     body = json.loads(message["Body"])
 
     job_id = body["job_id"]
     object_key = body["object_key"]
+    claim_token = str(uuid.uuid4())
+
+    attempt = int(
+        message.get("Attributes", {}).get(
+            "ApproximateReceiveCount", "1"
+        )
+    )
+
+    # Atomically claim the job
+    if not claim_job(job_id, claim_token):
+
+        response = dynamodb.get_item(
+            TableName=config.DYNAMODB_TABLE_NAME,
+            Key={"job_id": {"S": job_id}},
+            ConsistentRead=True,
+        )
+
+        item = response.get("Item", {})
+        status = item.get("status", {}).get("S")
+
+        if status == "COMPLETED":
+            logger.info("Skipping completed job: %s", job_id)
+
+            sqs.delete_message(
+                QueueUrl=queue_url,
+                ReceiptHandle=message["ReceiptHandle"],
+            )
+
+        return
 
     start_time = time.perf_counter()
 
-    logger.info("Processing job: %s", job_id)
-
-    update_job_status(job_id, "PROCESSING")
-
-    # Download PDF from S3
-    response = s3.get_object(
-        Bucket=config.S3_BUCKET_NAME,
-        Key=object_key,
+    logger.info(
+        "Processing job %s, attempt %d",
+        job_id,
+        attempt,
     )
 
-    contents = response["Body"].read()
+    try:
+        response = s3.get_object(
+            Bucket=config.S3_BUCKET_NAME,
+            Key=object_key,
+        )
 
-    # Extract document information
-    results = process_document(contents)
+        contents = response["Body"].read()
 
-    # Calculate processing latency in milliseconds
-    processing_time = round(
-        (time.perf_counter() - start_time) * 1000
-    )
+        results = process_document(contents)
 
-    # Persist results before acknowledging the message
-    save_results(job_id, results, processing_time)
+        processing_time = round(
+            (time.perf_counter() - start_time) * 1000
+        )
 
-    # Remove successfully processed message from SQS
+        save_results(
+            job_id,
+            results,
+            processing_time,
+            claim_token,
+        )
+
+    except Exception as error:
+        handle_failure(
+            job_id,
+            attempt,
+            error,
+            claim_token,
+        )
+
+        # Leave message in SQS for retry or DLQ routing
+        return
+
     sqs.delete_message(
         QueueUrl=queue_url,
         ReceiptHandle=message["ReceiptHandle"],
@@ -123,6 +237,9 @@ def run_worker():
             QueueUrl=queue_url,
             MaxNumberOfMessages=1,
             WaitTimeSeconds=10,
+            MessageSystemAttributeNames=[
+                "ApproximateReceiveCount"
+            ],
         )
 
         messages = response.get("Messages", [])
